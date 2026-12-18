@@ -42,6 +42,8 @@ from javax.swing import JPanel
 from javax.swing import JButton
 from javax.swing import JOptionPane
 from javax.swing import (JMenuItem)
+from javax.swing import JCheckBox
+from javax.swing import JScrollPane
 from javax.swing import JTextField
 from javax.swing import ImageIcon
 from javax.swing import SwingConstants
@@ -62,7 +64,17 @@ import time
 import uuid
 import traceback
 
-from threading import Thread
+from threading import Thread, Lock
+
+
+class CheckboxSelectionListener(ActionListener):
+    def __init__(self, checkboxes, selected):
+        self.checkboxes = checkboxes
+        self.selected = selected
+
+    def actionPerformed(self, event):
+        for checkbox, issue in self.checkboxes:
+            checkbox.setSelected(self.selected)
 
 
 # handles ASCII encoding errors.
@@ -76,8 +88,14 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
 
     def __init__(self):
         self.msgrel = False
-        self.project = False
+        self.projectChoiceMade = False
         self.projectId = None
+        self.isActionActive = False
+        self.isSending = False
+        self.lastActionStartedAt = 0
+        self.actionLock = Lock()
+        self.uploadLock = Lock()
+        self.submittedFileIds = set()
         print("[+] Loading... GAT CORE Extension")
 
     def registerExtenderCallbacks(self, callbacks):
@@ -106,16 +124,41 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         return
 
     def actionTarget(self, event):
+        if not self.actionLock.acquire(False):
+            print("[-] Duplicate send action ignored: another action is active.")
+            return
+        try:
+            now = time.time()
+            if self.isActionActive or self.isSending:
+                print("[-] Duplicate send action ignored: an issue selection or GAT upload is already in progress.")
+                return
+            # Ignore repeated context-menu events caused by a double click.
+            if now - self.lastActionStartedAt < 5:
+                print("[-] Duplicate send action ignored within the 5-second guard window.")
+                return
+
+            self.lastActionStartedAt = now
+            self.isActionActive = True
+            self._actionTarget(event)
+        finally:
+            self.isActionActive = False
+            # Start the repeat-action guard when the modal flow finishes, not
+            # when it opens. This blocks queued Burp events after Cancel or X.
+            self.lastActionStartedAt = time.time()
+            self.actionLock.release()
+
+    def _actionTarget(self, event):
         print("*" * 80)
 
         self.fileId = []
         requestResponses = self.invocation.getSelectedMessages()
         chosts, ihosts = self.countHostIssues(requestResponses)
 
-        if self.project <= 1:
+        if not self.projectChoiceMade:
             panelinput = JPanel()
             panelinput.add(JLabel("Project ID: "))
             projectq = JTextField(20)
+            projectq.setText(self.projectId or "")
             panelinput.add(projectq)
 
             result = JOptionPane.showOptionDialog(
@@ -132,9 +175,9 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                 return
 
             if result == JOptionPane.OK_OPTION:
-                self.project_id.setText(projectq.getText())
-                self.projectId = str(projectq.getText())
-                if not re.match('([0-9a-f]{24})', self.projectId):
+                selected_project_id = str(projectq.getText()).strip()
+                self.projectId = selected_project_id
+                if not re.match('^[0-9a-fA-F]{24}$', self.projectId):
                     self.projectId = None
                     mess = "Project Id, invalid format!".decode("utf8")
                     JOptionPane.showMessageDialog(
@@ -144,29 +187,28 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                         JOptionPane.ERROR_MESSAGE)
 
                     return
+                self.project_id.setText(self.projectId)
+                self.projectChoiceMade = True
+            elif result == 1:
+                self.projectId = None
+                self.project_id.setText("")
+                self.projectChoiceMade = True
+            else:
+                print("[-] Sending of Issues cancelled!")
+                return
 
-                mess = "Current session".decode("utf8")
-                ever = JOptionPane.showOptionDialog(
-                    None,
-                    "Request Project Id again?",
-                    mess,
-                    JOptionPane.DEFAULT_OPTION,
-                    JOptionPane.QUESTION_MESSAGE, None, [
-                        "Nunca", "Sim"], "Sim"
-                )
-
-                # let user select parameters for new session
-                if ever == JOptionPane.OK_OPTION:
-                    self.project = 2
-                else:
-                    self.project = 1
-
+        allIssues = []
+        seenHosts = set()
+        skippedFalsePositives = 0
         for reqResp in requestResponses:
             prtl = reqResp.getHttpService().getProtocol()
             url = reqResp.getHttpService().getHost()
+            hostKey = (prtl, url)
+            if hostKey in seenHosts:
+                continue
+            seenHosts.add(hostKey)
 
             requestIssues = self._callbacks.getScanIssues("{}://{}".format(prtl, url))
-            listIssues = []
 
             if requestIssues:
                 if len(requestIssues) > 0:
@@ -178,7 +220,11 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                             issue['Tool_Type'] = "BURP"
                             IssueType = scanissue.getIssueType()
                             IssueName = scanissue.getIssueName()
-                            IssueCrit = scanissue.getSeverity()
+                            IssueCrit = str(scanissue.getSeverity() or "").strip()
+                            if IssueCrit.lower() == "false positive":
+                                skippedFalsePositives += 1
+                                continue
+
                             IssueConf = scanissue.getConfidence()
                             protocol = scanissue.getHttpService().getProtocol()
                             host = scanissue.getHttpService().getHost()
@@ -200,10 +246,7 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                                 issue['DetailsFinding_Title'] = "No Issue name"
                                 issue['Recomenation_Title'] = "No Issue name"
 
-                            if "False positive" in IssueCrit:
-                                sTag = "False positive"
-                                IssueCrit = ""
-                            elif "Information" in IssueCrit:
+                            if "information" in IssueCrit.lower():
                                 IssueCrit = "Informative"
                                 sTag = ""
                             else:
@@ -261,20 +304,108 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                                     )
                                 )
 
-                            listIssues.append(issue)
+                            allIssues.append(issue)
 
-                    self.generateReportGat(listIssues)
+        if skippedFalsePositives:
+            print("[+] Excluded {} Burp false-positive issue(s).".format(
+                skippedFalsePositives))
+
+        selectedIssues = self.selectIssues(allIssues)
+        if selectedIssues is None:
+            print("[-] Sending of Issues cancelled!")
+            return
+        if not selectedIssues:
+            print("[-] No Issues selected for sending")
+            return
+
+        self.fileId = []
+        self.generateReportGat(selectedIssues)
+        chosts = len(set(
+            issue['Web_Application_URI'] for issue in selectedIssues
+        ))
+        ihosts = len(selectedIssues)
 
         # iniciar threads
         print("[+] Thread(s) Started...")
-        if self.project:
+        if self.projectId:
             print("[+] Sending Issues to Project ID: {}".format(
                 self.projectId
             ))
         print("[+] Sending {} host(s), total of {} Issue(s),\n".format(
             chosts, ihosts
         ))
-        self.launchThread(self.sendIssues)
+        self.isSending = True
+        try:
+            self.launchThread(self.sendIssues)
+        except Exception:
+            self.isSending = False
+            raise
+
+    def selectIssues(self, issues):
+        """Show findings with checkboxes and return only the selected rows."""
+        if not issues:
+            JOptionPane.showMessageDialog(
+                None,
+                "No eligible Burp issues were found for the selected hosts.",
+                "GAT CORE Integration",
+                JOptionPane.INFORMATION_MESSAGE)
+            return []
+
+        panel = JPanel()
+        panel.setLayout(BoxLayout(panel, BoxLayout.Y_AXIS))
+        checkboxes = []
+
+        for issue in issues:
+            title = issue.get('DetailsFinding_Title', 'No Issue name')
+            if len(title) > 100:
+                title = title[:97] + '...'
+            label = "{} | {} | {}{}".format(
+                issue.get('Severity', 'Informative'),
+                issue.get('Web_Application_URI', ''),
+                issue.get('Web_Application_Path', '/'),
+                " | " + title)
+            checkbox = JCheckBox(label)
+            checkbox.setSelected(True)
+            checkboxes.append((checkbox, issue))
+            panel.add(checkbox)
+
+        scroll = JScrollPane(panel)
+        scroll.setPreferredSize(Dimension(760, 440))
+        controls = JPanel(FlowLayout(FlowLayout.LEFT))
+        select_all = JButton("Selecionar tudo")
+        select_all.addActionListener(
+            CheckboxSelectionListener(checkboxes, True)
+        )
+        deselect_all = JButton("Desselecionar tudo")
+        deselect_all.addActionListener(
+            CheckboxSelectionListener(checkboxes, False)
+        )
+        controls.add(select_all)
+        controls.add(deselect_all)
+
+        selection_panel = JPanel(BorderLayout())
+        selection_panel.add(controls, BorderLayout.NORTH)
+        selection_panel.add(scroll, BorderLayout.CENTER)
+
+        result = JOptionPane.showOptionDialog(
+            None,
+            selection_panel,
+            "Selecionar issues do Burp para enviar ao GAT CORE",
+            JOptionPane.DEFAULT_OPTION,
+            JOptionPane.QUESTION_MESSAGE,
+            None,
+            ["Enviar selecionadas", "Cancelar"],
+            "Enviar selecionadas"
+        )
+
+        if result == 1:
+            print("[-] Issue selection cancelled by user.")
+            return None
+        if result != 0:
+            print("[-] Issue selection dialog closed without sending.")
+            return None
+        return [issue for checkbox, issue in checkboxes
+                if checkbox.isSelected()]
 
     def actionScanner(self):
         pass
@@ -378,14 +509,17 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
 
     def save_config(self, _):
         """Save settings."""
-        url = self.host_api.getText()
+        try:
+            url = self.normalizeApiUrl(self.host_api.getText())
+        except Exception as e:
+            JOptionPane.showMessageDialog(
+                None,
+                "Invalid API URL: {}".format(e),
+                "Error",
+                JOptionPane.ERROR_MESSAGE)
+            return
+
         token = self.api_token.getText()
-
-        if re.match('https?://', url):
-            url = re.sub('https?://', '', url)
-
-        if url[-1:] == "/":
-            url = url[:-1]
 
         if re.match('^(?i)Bearer ', token):
             token = re.sub('^(?i)Bearer ', '', token)
@@ -474,13 +608,22 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         """Passes the UI to burp"""
         return self.gui_elements
 
+    def getExportFilePath(self, file_id):
+        """Return a CSV path under src/exports, independent of Burp's cwd."""
+        ext_file = self._callbacks.getExtensionFilename()
+        base_dir = os.path.dirname(os.path.abspath(ext_file)) if ext_file else os.getcwd()
+
+        export_dir = os.path.join(base_dir, 'exports')
+        if not os.path.isdir(export_dir):
+            os.makedirs(export_dir)
+        return os.path.join(export_dir, '{}.csv'.format(file_id))
+
+
     def generateReportGat(self, rows):
         quote = '"'
         Id = uuid.uuid4().hex
         self.fileId.append(Id)
-        path = os.getcwd()
-        folder = "\\exports\\"
-        file_name = "{}{}{}.csv".format(path, folder, Id)
+        file_name = self.getExportFilePath(Id)
 
         with open(file_name, mode='w') as csv_file:
             fields = [
@@ -502,12 +645,24 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         return Id
 
     def sendIssues(self):
-        for Id in self.fileId:
-            print("[+] Processing ID: {}".format(Id))
-            path = os.getcwd()
-            folder = "\\exports\\"
-            file_name = "{}{}{}.csv".format(path, folder, Id)
-            self.launchThread(self.requestAPI, arguments=file_name)
+        try:
+            # Consume the queue once so a second worker cannot replay the
+            # same generated report IDs.
+            if not self.uploadLock.acquire(False):
+                print("[-] Duplicate upload worker ignored.")
+                return
+            try:
+                pendingIds = list(self.fileId)
+                self.fileId = []
+            finally:
+                self.uploadLock.release()
+
+            for Id in pendingIds:
+                print("[+] Processing ID: {}".format(Id))
+                file_name = self.getExportFilePath(Id)
+                self.requestAPI(file_name)
+        finally:
+            self.isSending = False
 
     def launchThread(self, targetFunction, arguments=None, retur=False):   
         """Launches a thread against a specified target function"""
@@ -544,64 +699,159 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
 
         return count, icount
 
+    def normalizeApiUrl(self, api_uri):
+        """Normalize the configured GAT API URL while retaining its scheme and port."""
+        api_uri = (api_uri or '').strip()
+        if not api_uri:
+            raise ValueError("API URL is required")
+
+        if not re.match('^https?://', api_uri, re.I):
+            if re.match('^(localhost|127\\.0\\.0\\.1)(:[0-9]+)?(/|$)', api_uri, re.I):
+                api_uri = "http://{}".format(api_uri)
+            else:
+                api_uri = "https://{}".format(api_uri)
+
+        parsed_url = URL(api_uri)
+        if parsed_url.getProtocol().lower() not in ['http', 'https']:
+            raise ValueError("Only HTTP and HTTPS URLs are supported")
+        if not parsed_url.getHost():
+            raise ValueError("API URL must include a host")
+
+        return api_uri.rstrip('/')
+
+    def resolveApiConnection(self, api_uri):
+        """Resolve URL, port, TLS, host header, and base path for a GAT request."""
+        normalized_url = self.normalizeApiUrl(api_uri)
+        configured_url = URL(normalized_url)
+        host = configured_url.getHost()
+        is_local = host.lower() in ['localhost', '127.0.0.1']
+
+        if is_local:
+            protocol = configured_url.getProtocol().lower()
+            port = configured_url.getPort()
+            if port == -1:
+                port = configured_url.getDefaultPort()
+            use_https = protocol == 'https'
+        else:
+            # Preserve the existing remote behavior: HTTPS on port 443.
+            protocol = 'https'
+            port = 443
+            use_https = True
+
+        if port <= 0:
+            raise ValueError("API URL has an invalid port")
+
+        default_port = 443 if protocol == 'https' else 80
+        host_header = host
+        if port != default_port:
+            host_header = "{}:{}".format(host, port)
+
+        base_path = configured_url.getPath() or ''
+        if base_path == '/':
+            base_path = ''
+        else:
+            base_path = base_path.rstrip('/')
+
+        return protocol, host, port, use_https, host_header, base_path, is_local
+
+    def buildApiRequestUrl(self, connection, resource):
+        """Build the target URL and request path from a resolved connection."""
+        protocol, host, port, use_https, host_header, base_path, is_local = connection
+        request_path = "{}{}".format(base_path, resource)
+        api_url = URL(protocol, host, port, request_path)
+        return api_url, request_path, host_header, port, use_https, is_local
+
     def requestAPI(self, filename):
+        report_id = os.path.splitext(os.path.basename(filename))[0]
+        if not self.uploadLock.acquire(False):
+            print("[-] Duplicate upload ignored for report ID: {}".format(
+                report_id))
+            return
+        try:
+            if report_id in self.submittedFileIds:
+                print("[-] Duplicate upload ignored for report ID: {}".format(
+                    report_id))
+                return
+            self.submittedFileIds.add(report_id)
+        finally:
+            self.uploadLock.release()
+
+        print("[+] Sending report ID to GAT: {}".format(report_id))
         load_setting = self._callbacks.loadExtensionSetting
         api_uri = load_setting('host_api') or ''
         api_token = load_setting('api_token') or ''
         projectid = self.projectId
 
         name_csv = os.path.basename(filename)
-        if projectid:
-            resource = "/app/vulnerability/upload/api/Burp/{}".format(
-                projectid
-            )
+        try:
+            connection = self.resolveApiConnection(api_uri)
+            is_local = connection[6]
 
-        else:
-            resource = "/app/vulnerability/upload/api/Burp"
+            if is_local:
+                resource = "/vulnerability/upload/api/Burp"
+            else:
+                resource = "/app/vulnerability/upload/api/Burp"
 
-        # print(resource)
-        protocol = "http" if api_uri == "localhost" else "https"
-        gatPoint = "{}://{}{}".format(protocol, api_uri, resource)
+            if projectid:
+                resource = "{}/{}".format(resource, projectid)
+
+            # The user can send only selected findings. Do not let findings
+            # omitted from this CSV be treated as fixed by the GAT scan.
+            resource = "{}?ignoreIssuesNotPresentInFile=true".format(resource)
+
+            api_url, request_path, host_header, port, use_https, is_local = \
+                self.buildApiRequestUrl(connection, resource)
+        except Exception as e:
+            print("[-] Invalid GAT API URL: {}".format(e))
+            return
 
         try:
             dataList = []
-            api_url = URL(gatPoint)
-            boundary = name_csv.replace(".csv", "")
+            boundary = "----Boundary{}".format(name_csv.replace(".csv", ""))
 
-            headers = ArrayList()
-            headers.add('POST %s HTTP/1.1' % resource)
-            headers.add('Host: %s' % api_uri)
-            headers.add('Authorization: Bearer %s' % api_token)
-            headers.add('Accept: application/json')
-            headers.add(
-                'Content-type: multipart/form-data; boundary={}'.format(
-                    boundary)
-            )
-
+            # 1. Monta o corpo primeiro para calcular o tamanho exato
             dataList.append('--' + boundary)
             dataList.append(
-                'Content-Disposition: form-data; name=file; filename={}'.format(
+                'Content-Disposition: form-data; name="file"; filename="{}"'.format(
                     name_csv)
             )
-
             dataList.append('Content-Type: text/csv')
             dataList.append('')
-            with open(filename) as f:
+
+            with open(filename, 'rb') as f:
                 dataList.append(f.read())
 
-            dataList.append('--'+boundary+'--')
+            dataList.append('--' + boundary + '--')
             dataList.append('')
             body = '\r\n'.join(dataList)
 
-            newBody = self._helpers.bytesToString(body)
+            # CORREÇÃO: Converte string para bytes (e não bytesToString)
+            newBody = self._helpers.stringToBytes(body)
+
+            # 2. Monta os headers completos para evitar bloqueio da Cloudflare (403)
+            protocol = "https" if use_https else "http"
+            headers = ArrayList()
+            headers.add('POST %s HTTP/1.1' % request_path)
+            headers.add('Host: %s' % host_header)
+            headers.add('User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+            headers.add('Accept: application/json, text/plain, */*')
+            headers.add('Accept-Language: pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7')
+            headers.add('Authorization: Bearer %s' % api_token)
+            headers.add('Origin: %s://%s' % (protocol, host_header))
+            headers.add('Referer: %s://%s/' % (protocol, host_header))
+            headers.add(
+                'Content-Type: multipart/form-data; boundary={}'.format(
+                    boundary)
+            )
+            headers.add('Content-Length: %d' % len(newBody))
+            headers.add('Connection: close')
 
             newRequest = self._helpers.buildHttpMessage(headers, newBody)
 
-            requestInfo = self._helpers.analyzeRequest(newRequest)
-            headers = requestInfo.getHeaders()
-
             response = self._callbacks.makeHttpRequest(
-                api_url.getHost(), 443, True, newRequest)
+                api_url.getHost(), port, use_https, newRequest)
+            if response is None:
+                raise Exception("No response received from GAT API")
 
             response_info = self._helpers.analyzeResponse(response)
 
@@ -612,22 +862,26 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
             print("[-] Issues failed file or sending ID:{} - Error: {}".format(
                 name_csv, e)
             )
+            return
 
-        if response_info.getStatusCode() == 200:
+        status_code = response_info.getStatusCode()
+        if status_code == 200 or status_code == 201:
             self.removeCSV(filename)
             print("[+] Success ID: {}".format(name_csv.replace(".csv", "")))
 
         else:
-            print("[-] Failed sending Issues ID: {} - code :{}".format(
-                name_csv.replace(".csv", ""), response_info.getStatusCode()))
-
-            if response_value:
-                print("Error: {}".format(response_value))
+            msg_erro = "Code: {}\nHeaders: {}\nBody: {}".format(
+                status_code,
+                response_info.getHeaders(),
+                response_value[:500] if response_value else "Vazio"
+            )
+            print("[-] Failed sending Issues ID: {} - {}".format(
+                name_csv.replace(".csv", ""), msg_erro))
 
             JOptionPane.showMessageDialog(
                 None,
+                msg_erro,
                 "Failed to send Issues",
-                "Error",
                 JOptionPane.ERROR_MESSAGE)
             self.removeCSV(filename)
 
@@ -640,15 +894,13 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         api_token = load_setting('api_token') or ''
 
         resource = "/api/v1/me"
-
-        protocol = "http" if api_uri == "localhost" else "https"
-        gatPoint = "{}://{}{}".format(protocol, api_uri, resource)
-
-        api_url = URL(gatPoint)
+        connection = self.resolveApiConnection(api_uri)
+        api_url, request_path, host_header, port, use_https, is_local = \
+            self.buildApiRequestUrl(connection, resource)
 
         headers = ArrayList()
-        headers.add('GET %s HTTP/1.1' % resource)
-        headers.add('Host: %s' % api_uri)
+        headers.add('GET %s HTTP/1.1' % request_path)
+        headers.add('Host: %s' % host_header)
         headers.add('Authorization: Bearer %s' % api_token)
         headers.add('Content-Type: application/json')
 
@@ -658,7 +910,7 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         headers = requestInfo.getHeaders()
 
         response = self._callbacks.makeHttpRequest(
-            api_url.getHost(), 443, True, newRequest)
+            api_url.getHost(), port, use_https, newRequest)
 
         response_info = self._helpers.analyzeResponse(response)
         response_value = self._helpers.bytesToString(
@@ -678,8 +930,8 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
             raise ValueError("file {} is not a file".format(path))
 
     def clsProjectId(self, _):
-        self.project_id.setText(None)
-        self.project = False
+        self.project_id.setText("")
+        self.projectChoiceMade = False
         self.projectId = None
         JOptionPane.showMessageDialog(
             None,

@@ -43,9 +43,21 @@ In the "Target" Tab when clicking with the right mouse button, the option submen
 
 After clicking on "Sending Issues", you must confirm project to send hosts or not use project.
 
+The project choice (a Project ID or **No Project**) is reused for the current Burp session. Choose **Limpar ID Projeto** on the GAT CORE Settings tab to select a different project.
+
+The extension then displays the findings for the selected hosts. All findings are selected by default. Use **Selecionar tudo** or **Desselecionar tudo**, or change individual checkboxes, then choose **Enviar selecionadas**. Choosing **Cancelar** stops the export.
+
+Issues whose Burp severity is **False positive** are excluded before the selection dialog and are not written to the CSV or sent to GAT. The Output tab logs how many were excluded.
+
+Repeated context-menu actions within five seconds are ignored, and each generated CSV ID is submitted at most once per extension session. The Output tab logs the report ID for each upload attempt so duplicate executions can be matched to their requests.
+
+Uploads set `ignoreIssuesNotPresentInFile=true`, so existing GAT issues omitted from a partial selection are not concluded by that scan. Burp CSV rows do not provide a new GAT issue status; the GAT status resolver preserves the current status for matched issues that are open.
+
 ![Alt text](images/img-7.png?raw=true "Sending")
 
 The number of hosts will be confirmed and their number of issues. After sending in the Tab "Extender", subTab "Output" will be confirmed the processing and sending of Issues.
+
+The Output reports **[SUCCESS]** only after GAT reports the scan processing as completed successfully. It logs **[FAIL]** with the HTTP or processing error, or **[PENDING]** if processing is still running after two minutes. The CSV is retained unless processing succeeds.
 
 ![Alt text](images/img-8.png?raw=true " Issues GAT Core Send")
 
