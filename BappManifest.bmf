@@ -6,8 +6,8 @@ ScreenVersion: 1.0.2
 SerialVersion: 5
 MinPlatformVersion: 0
 ProOnly: True
-Author: Julio C. Almeida
-ShortDescription: Integrates with GAT Digital
+Author: GAT Dev Team
+ShortDescription: Burp integration with GAT Core
 EntryPoint: src/main.py
-BuildCommand: 
+BuildCommand:
 SupportedProducts: Pro
