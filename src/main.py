@@ -793,7 +793,7 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         try:
             if len(data) > self.CSV_CONTENT_LIMIT:
                 data = Arrays.copyOf(data, self.CSV_CONTENT_LIMIT)
-            return "BASE64_DECODE:{}".format(
+            return "BASE64:{}".format(
                 Base64.getEncoder().encodeToString(data))
         except Exception as e:
             print("[-] Unable to encode content for CSV: {}".format(e))
