@@ -1,22 +1,5 @@
 # -*- coding: utf-8 -*-
 
-"""
-/*******************************************************************************
-  Copyright (C) 2020, GAT Digital - Almeida, Julio.
-
-  Filename: main.py
-  File Id: 0001
-  Project: Burp Extension Gat Core Integration
-  Description: Extension to integration scan results to centralized GAT Core scans
-
-
-  Date           Version      Action          Author             Changes
-  ------------------------------------------------------------------------------
-  2020/07/17      1.0          Init            Julio C. Almeida   N/A
-  2023/03/06      1.0          Change          Julio C. Almeida   getScanIssues() and Languages
-*******************************************************************************/
-"""
-
 from burp import IBurpExtender
 from burp import IBurpExtenderCallbacks
 from burp import IContextMenuFactory
@@ -33,6 +16,7 @@ from java.awt import Color
 from java.awt import Font
 
 from java.awt.event import ActionListener
+from java.awt.event import ItemListener
 
 
 from javax.swing import Box
@@ -47,6 +31,8 @@ from javax.swing import JScrollPane
 from javax.swing import JTextField
 from javax.swing import ImageIcon
 from javax.swing import SwingConstants
+from javax.swing import SwingUtilities
+from javax.swing.event import DocumentListener
 
 from javax.swing.border import EmptyBorder
 
@@ -54,6 +40,8 @@ from java.net import URL
 import java.lang.ClassLoader
 
 from java.util import ArrayList
+from java.util import Arrays
+from java.util import Base64
 
 import os
 import re
@@ -62,19 +50,45 @@ import csv
 import json
 import time
 import uuid
+import hashlib
 import traceback
 
 from threading import Thread, Lock
 
 
 class CheckboxSelectionListener(ActionListener):
-    def __init__(self, checkboxes, selected):
+    def __init__(self, checkboxes, selected, on_change=None):
         self.checkboxes = checkboxes
         self.selected = selected
+        self.on_change = on_change
 
     def actionPerformed(self, event):
-        for checkbox, issue in self.checkboxes:
+        for checkbox, issue, search_text in self.checkboxes:
             checkbox.setSelected(self.selected)
+        if self.on_change:
+            self.on_change()
+
+
+class IssueSelectionListener(ItemListener):
+    def __init__(self, on_change):
+        self.on_change = on_change
+
+    def itemStateChanged(self, event):
+        self.on_change()
+
+
+class IssueFilterDocumentListener(DocumentListener):
+    def __init__(self, on_change):
+        self.on_change = on_change
+
+    def changedUpdate(self, event):
+        self.on_change()
+
+    def insertUpdate(self, event):
+        self.on_change()
+
+    def removeUpdate(self, event):
+        self.on_change()
 
 
 # handles ASCII encoding errors.
@@ -86,12 +100,19 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                    ActionListener, ITab, IHttpService, IScanIssue,
                    IBurpExtenderCallbacks):
 
+    CSV_CONTENT_LIMIT = 1024
+    ALLOWED_PAYLOAD_MIME_TYPES = set([
+        'text/html', 'text/plain', 'text/xml', 'text/json',
+        'application/xml', 'application/json', 'application/xhtml+xml'
+    ])
+
     def __init__(self):
         self.msgrel = False
         self.projectChoiceMade = False
         self.projectId = None
         self.isActionActive = False
         self.isSending = False
+        self.sendThread = None
         self.lastActionStartedAt = 0
         self.actionLock = Lock()
         self.uploadLock = Lock()
@@ -125,16 +146,30 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
 
     def actionTarget(self, event):
         if not self.actionLock.acquire(False):
-            print("[-] Duplicate send action ignored: another action is active.")
+            print("[i] Another send action is already being processed; "
+                  "repeated action ignored.")
             return
         try:
             now = time.time()
-            if self.isActionActive or self.isSending:
-                print("[-] Duplicate send action ignored: an issue selection or GAT upload is already in progress.")
+            send_thread = getattr(self, 'sendThread', None)
+            send_thread_alive = (
+                send_thread is not None and send_thread.isAlive())
+            if self.isSending and not send_thread_alive:
+                print("[+] Previous GAT upload worker is no longer running; "
+                      "resetting send state.")
+                self.isSending = False
+            if self.isActionActive:
+                print("[i] Another send action is already being processed; "
+                      "repeated action ignored.")
+                return
+            if self.isSending:
+                print("[i] GAT upload already in progress; "
+                      "repeated send action ignored.")
                 return
             # Ignore repeated context-menu events caused by a double click.
             if now - self.lastActionStartedAt < 5:
-                print("[-] Duplicate send action ignored within the 5-second guard window.")
+                print("[i] Repeated send action ignored "
+                      "(the previous send finished moments ago).")
                 return
 
             self.lastActionStartedAt = now
@@ -199,16 +234,22 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
 
         allIssues = []
         seenHosts = set()
+        targetHosts = []
         skippedFalsePositives = 0
         for reqResp in requestResponses:
-            prtl = reqResp.getHttpService().getProtocol()
-            url = reqResp.getHttpService().getHost()
-            hostKey = (prtl, url)
+            service = reqResp.getHttpService()
+            protocol = service.getProtocol()
+            host = service.getHost()
+            port = service.getPort()
+            hostKey = (protocol.lower(), host.lower(), port)
             if hostKey in seenHosts:
                 continue
             seenHosts.add(hostKey)
+            targetHosts.append("{}://{}:{}".format(protocol, host, port))
+            print("[+] Selected target: {}://{}:{}".format(
+                protocol, host, port))
 
-            requestIssues = self._callbacks.getScanIssues("{}://{}".format(prtl, url))
+            requestIssues = self.getIssuesForService(service)
 
             if requestIssues:
                 if len(requestIssues) > 0:
@@ -226,18 +267,17 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                                 continue
 
                             IssueConf = scanissue.getConfidence()
-                            protocol = scanissue.getHttpService().getProtocol()
-                            host = scanissue.getHttpService().getHost()
-                            IssuePath = i.getUrl().getPath()
+                            issue_url = scanissue.getUrl()
+                            protocol = issue_url.getProtocol()
+                            host = issue_url.getHost()
+                            IssuePath = self.getIssueRequestPath(scanissue)
                             IssueDesc = scanissue.getIssueDetail()
                             IssueDescBk = scanissue.getIssueBackground()
                             IssueRecom = scanissue.getRemediationDetail()
                             IssueRecomBk = scanissue.getRemediationBackground()
 
-                            if IssueType:
-                                issue['IssueType'] = scanissue.getIssueType()
-                            else:
-                                issue['IssueType'] = 0000
+                            if not IssueType:
+                                IssueType = 0
 
                             if IssueName:
                                 issue['DetailsFinding_Title'] = IssueName
@@ -245,6 +285,15 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                             else:
                                 issue['DetailsFinding_Title'] = "No Issue name"
                                 issue['Recomenation_Title'] = "No Issue name"
+
+                            issue['IssueType'] = "burp-{}".format(
+                                hashlib.md5(
+                                    "{}{}".format(
+                                        IssueType,
+                                        issue['DetailsFinding_Title']
+                                    ).encode("utf-8")
+                                ).hexdigest()
+                            )
 
                             if "information" in IssueCrit.lower():
                                 IssueCrit = "Informative"
@@ -304,13 +353,16 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                                     )
                                 )
 
+                            issue.update(
+                                self.createContentColumns(scanissue))
+
                             allIssues.append(issue)
 
         if skippedFalsePositives:
             print("[+] Excluded {} Burp false-positive issue(s).".format(
                 skippedFalsePositives))
 
-        selectedIssues = self.selectIssues(allIssues)
+        selectedIssues = self.selectIssues(allIssues, targetHosts)
         if selectedIssues is None:
             print("[-] Sending of Issues cancelled!")
             return
@@ -336,12 +388,12 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         ))
         self.isSending = True
         try:
-            self.launchThread(self.sendIssues)
+            self.sendThread = self.launchThread(self.sendIssues)
         except Exception:
             self.isSending = False
             raise
 
-    def selectIssues(self, issues):
+    def selectIssues(self, issues, target_hosts=None):
         """Show findings with checkboxes and return only the selected rows."""
         if not issues:
             JOptionPane.showMessageDialog(
@@ -359,33 +411,78 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
             title = issue.get('DetailsFinding_Title', 'No Issue name')
             if len(title) > 100:
                 title = title[:97] + '...'
-            label = "{} | {} | {}{}".format(
+            label = "{} | {} | {}".format(
                 issue.get('Severity', 'Informative'),
-                issue.get('Web_Application_URI', ''),
-                issue.get('Web_Application_Path', '/'),
-                " | " + title)
+                title,
+                issue.get('Web_Application_Path', '/'))
+            search_text = label.lower()
             checkbox = JCheckBox(label)
             checkbox.setSelected(True)
-            checkboxes.append((checkbox, issue))
+            checkboxes.append((checkbox, issue, search_text))
             panel.add(checkbox)
+
+        total_count = len(issues)
+        count_label = JLabel("")
+
+        def refresh_count():
+            selected_count = sum(
+                1 for checkbox, issue, search_text in checkboxes
+                if checkbox.isSelected())
+            count_label.setText(
+                "Total de issues: {} | Selecionadas: {}".format(
+                    total_count, selected_count))
+
+        def apply_filter():
+            query = filter_field.getText().strip().lower()
+            for checkbox, issue, search_text in checkboxes:
+                checkbox.setVisible(not query or query in search_text)
+            panel.revalidate()
+            panel.repaint()
+
+        selection_listener = IssueSelectionListener(refresh_count)
+        for checkbox, issue, search_text in checkboxes:
+            checkbox.addItemListener(selection_listener)
+
+        header = JPanel()
+        header.setLayout(BoxLayout(header, BoxLayout.Y_AXIS))
+
+        if target_hosts:
+            host_label = JLabel("Host(s): {}".format(
+                ", ".join(target_hosts)))
+            host_label.setFont(
+                host_label.getFont().deriveFont(Font.BOLD))
+            header.add(host_label)
+
+        filter_row = JPanel(FlowLayout(FlowLayout.LEFT))
+        filter_row.add(JLabel("Filtrar:"))
+        filter_field = JTextField(40)
+        filter_field.getDocument().addDocumentListener(
+            IssueFilterDocumentListener(apply_filter))
+        filter_row.add(filter_field)
+        header.add(filter_row)
 
         scroll = JScrollPane(panel)
         scroll.setPreferredSize(Dimension(760, 440))
         controls = JPanel(FlowLayout(FlowLayout.LEFT))
         select_all = JButton("Selecionar tudo")
         select_all.addActionListener(
-            CheckboxSelectionListener(checkboxes, True)
+            CheckboxSelectionListener(checkboxes, True, refresh_count)
         )
         deselect_all = JButton("Desselecionar tudo")
         deselect_all.addActionListener(
-            CheckboxSelectionListener(checkboxes, False)
+            CheckboxSelectionListener(checkboxes, False, refresh_count)
         )
         controls.add(select_all)
         controls.add(deselect_all)
+        controls.add(count_label)
+        header.add(controls)
 
         selection_panel = JPanel(BorderLayout())
-        selection_panel.add(controls, BorderLayout.NORTH)
+        selection_panel.add(header, BorderLayout.NORTH)
         selection_panel.add(scroll, BorderLayout.CENTER)
+
+        refresh_count()
+        apply_filter()
 
         result = JOptionPane.showOptionDialog(
             None,
@@ -404,7 +501,7 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         if result != 0:
             print("[-] Issue selection dialog closed without sending.")
             return None
-        return [issue for checkbox, issue in checkboxes
+        return [issue for checkbox, issue, search_text in checkboxes
                 if checkbox.isSelected()]
 
     def actionScanner(self):
@@ -629,7 +726,9 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
             fields = [
                 'Tool_Type', 'IssueType', 'DetailsFinding_Title', 'Severity',
                 'Web_Application_URI', 'Web_Application_Path', 'fTag', 'sTag',
-                'Description', 'Recomenation_Title', 'Recommendation'
+                'Description', 'Recomenation_Title', 'Recommendation',
+                'Request_Headers', 'Request_Payload', 'Response_Headers',
+                'Response_Payload'
             ]
             writer = csv.DictWriter(
                 csv_file,
@@ -646,10 +745,12 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
 
     def sendIssues(self):
         try:
+            print("[+] GAT upload worker started.")
             # Consume the queue once so a second worker cannot replay the
             # same generated report IDs.
             if not self.uploadLock.acquire(False):
-                print("[-] Duplicate upload worker ignored.")
+                print("[i] Upload worker already running; "
+                      "repeated worker ignored.")
                 return
             try:
                 pendingIds = list(self.fileId)
@@ -663,6 +764,7 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
                 self.requestAPI(file_name)
         finally:
             self.isSending = False
+            print("[+] GAT upload worker finished.")
 
     def launchThread(self, targetFunction, arguments=None, retur=False):   
         """Launches a thread against a specified target function"""
@@ -682,20 +784,307 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
         if retur:
             r = t.join()
             return r
+        return t
+
+    def encodeContentForCsv(self, data):
+        """Base64-encode content for a CSV cell, capped at 1 KB."""
+        if data is None or len(data) == 0:
+            return ""
+        try:
+            if len(data) > self.CSV_CONTENT_LIMIT:
+                data = Arrays.copyOf(data, self.CSV_CONTENT_LIMIT)
+            return "BASE64_DECODE:{}".format(
+                Base64.getEncoder().encodeToString(data))
+        except Exception as e:
+            print("[-] Unable to encode content for CSV: {}".format(e))
+            return ""
+
+    def isAllowedPayloadMimeType(self, content_type):
+        mime = (content_type or "").split(";")[0].strip().lower()
+        if not mime:
+            return False
+        if mime in self.ALLOWED_PAYLOAD_MIME_TYPES:
+            return True
+        return mime.endswith("+json") or mime.endswith("+xml")
+
+    def isAllowedTextPayload(self, content_type, data):
+        if data is None or len(data) == 0:
+            return False
+        if not self.isAllowedPayloadMimeType(content_type):
+            return False
+        sample_len = min(len(data), self.CSV_CONTENT_LIMIT)
+        binary_bytes = 0
+        for index in range(sample_len):
+            value = data[index] & 0xFF
+            if value == 0:
+                return False
+            if value < 9 or (13 < value < 32):
+                binary_bytes += 1
+        return binary_bytes * 10 <= sample_len
+
+    def getHeaderValue(self, headers, name):
+        prefix = "{}:".format(name.lower())
+        for header in headers:
+            text = "{}".format(header)
+            if text.lower().startswith(prefix):
+                return text.split(":", 1)[1].strip()
+        return ""
+
+    def getPayloadForCsv(self, headers, body):
+        content_type = self.getHeaderValue(headers, 'Content-Type')
+        content_encoding = self.getHeaderValue(headers, 'Content-Encoding')
+        if content_encoding and content_encoding.lower() != 'identity':
+            return ""
+        if not self.isAllowedTextPayload(content_type, body):
+            return ""
+        return self.encodeContentForCsv(body)
+
+    def createContentColumns(self, issue):
+        """Extract headers and small text payloads of the issue evidence."""
+        columns = {
+            'Request_Headers': '',
+            'Request_Payload': '',
+            'Response_Headers': '',
+            'Response_Payload': ''
+        }
+        message = self.getIssueEvidenceMessage(issue)
+        if message is None:
+            return columns
+
+        request = message.getRequest()
+        if request is not None:
+            request_info = self._helpers.analyzeRequest(request)
+            request_headers = request_info.getHeaders()
+            columns['Request_Headers'] = self.encodeContentForCsv(
+                self._helpers.stringToBytes(
+                    "\r\n".join(["{}".format(h) for h in request_headers])))
+            body_offset = request_info.getBodyOffset()
+            if body_offset < len(request):
+                columns['Request_Payload'] = self.getPayloadForCsv(
+                    request_headers,
+                    Arrays.copyOfRange(request, body_offset, len(request)))
+
+        response = message.getResponse()
+        if response is not None:
+            response_info = self._helpers.analyzeResponse(response)
+            response_headers = response_info.getHeaders()
+            columns['Response_Headers'] = self.encodeContentForCsv(
+                self._helpers.stringToBytes(
+                    "\r\n".join(["{}".format(h) for h in response_headers])))
+            body_offset = response_info.getBodyOffset()
+            if body_offset < len(response):
+                columns['Response_Payload'] = self.getPayloadForCsv(
+                    response_headers,
+                    Arrays.copyOfRange(response, body_offset, len(response)))
+
+        return columns
+
+    def getRequestPath(self, message):
+        """Return the path of the request stored in an evidence message."""
+        path = ""
+        try:
+            request_url = message.getUrl()
+            if request_url is not None:
+                path = request_url.getPath() or ""
+        except Exception:
+            path = ""
+        if not path:
+            try:
+                request_url = self._helpers.analyzeRequest(
+                    message.getRequest()).getUrl()
+                if request_url is not None:
+                    path = request_url.getPath() or ""
+            except Exception:
+                path = ""
+        return path
+
+    def getMessageTarget(self, message):
+        """Return (protocol, host, port) of the URL of an HTTP message."""
+        try:
+            url = message.getUrl()
+        except Exception:
+            url = None
+        if url is not None:
+            protocol = url.getProtocol()
+            port = url.getPort()
+            if port == -1:
+                port = url.getDefaultPort()
+            return protocol, url.getHost(), port
+        service = message.getHttpService()
+        if service is None:
+            return None
+        return (
+            service.getProtocol(),
+            service.getHost(),
+            service.getPort(),
+        )
+
+    def targetsMatch(self, left, right):
+        if left is None or right is None:
+            return False
+        if left[0] is None or left[1] is None:
+            return False
+        if right[0] is None or right[1] is None:
+            return False
+        return (left[0].lower() == right[0].lower()
+                and left[1].lower() == right[1].lower()
+                and left[2] == right[2])
+
+    def getIssueEvidenceMessage(self, issue):
+        """Return the evidence message Burp actually sent for the issue.
+
+        Only messages sent to the issue's own host are considered; evidence
+        collected while Burp followed a redirect to another host is ignored.
+        Burp can alter the URI path while testing (for example when injecting
+        into path segments), so issue.getUrl() keeps the original path. Prefer
+        the evidence request whose path differs from it; otherwise use the
+        first message that has a request on the issue's host.
+        """
+        messages = issue.getHttpMessages()
+        if not messages:
+            return None
+        issue_target = self.getIssueTarget(issue)
+        issue_url = issue.getUrl()
+        issue_path = ""
+        if issue_url is not None:
+            issue_path = issue_url.getPath() or ""
+        fallback = None
+        ignored_targets = []
+        for message in messages:
+            if message.getRequest() is None:
+                continue
+            message_target = self.getMessageTarget(message)
+            if (issue_target is not None and message_target is not None
+                    and not self.targetsMatch(issue_target, message_target)):
+                ignored_targets.append("{}://{}:{}".format(
+                    message_target[0], message_target[1], message_target[2]))
+                continue
+            if fallback is None:
+                fallback = message
+            path = self.getRequestPath(message)
+            if path and path != issue_path:
+                if ignored_targets:
+                    print(
+                        "[+] Ignored evidence from other host(s) for issue "
+                        "on {}://{}:{}: {}".format(
+                            issue_target[0], issue_target[1], issue_target[2],
+                            ", ".join(ignored_targets)))
+                return message
+        if ignored_targets:
+            print(
+                "[+] Ignored evidence from other host(s) for issue on "
+                "{}://{}:{}: {}".format(
+                    issue_target[0], issue_target[1], issue_target[2],
+                    ", ".join(ignored_targets)))
+        return fallback
+
+    def getIssueRequestPath(self, issue):
+        """Return the request path Burp actually sent for the issue."""
+        message = self.getIssueEvidenceMessage(issue)
+        if message is not None:
+            path = self.getRequestPath(message)
+            if path:
+                return path
+        issue_url = issue.getUrl()
+        if issue_url is not None:
+            return issue_url.getPath() or ""
+        return ""
+
+    def getIssueTarget(self, issue):
+        """Return (protocol, host, port) of the URL where the issue was found.
+
+        IScanIssue.getUrl() is authoritative. For issues found while Burp
+        followed a redirect, getHttpService() can still point at the service
+        of the request that triggered the redirect, so it must not be used
+        to decide which host an issue belongs to.
+        """
+        issue_url = issue.getUrl()
+        if issue_url is not None:
+            protocol = issue_url.getProtocol()
+            port = issue_url.getPort()
+            if port == -1:
+                port = issue_url.getDefaultPort()
+            return protocol, issue_url.getHost(), port
+
+        issue_service = issue.getHttpService()
+        if issue_service is None:
+            return None
+        return (
+            issue_service.getProtocol(),
+            issue_service.getHost(),
+            issue_service.getPort(),
+        )
+
+    def issueMatchesService(self, issue, service):
+        service_target = (
+            service.getProtocol(), service.getHost(), service.getPort())
+        issue_target = self.getIssueTarget(issue)
+        if not self.targetsMatch(issue_target, service_target):
+            return False
+        messages = issue.getHttpMessages()
+        if messages:
+            evidence_targets = []
+            for message in messages:
+                message_target = self.getMessageTarget(message)
+                if message_target is not None:
+                    evidence_targets.append(message_target)
+            if evidence_targets and not any(
+                    self.targetsMatch(t, service_target)
+                    for t in evidence_targets):
+                return False
+        return True
+
+    def getIssuesForService(self, service):
+        """Return scan issues located on exactly this protocol/host/port.
+
+        Burp's getScanIssues() matches issues by URL prefix, so a prefix like
+        "https://example.com" also returns issues for other targets such as
+        "https://example.com.other", the same host on a different port, or
+        requests that only reference the host (for example as a redirect_uri
+        parameter). Each issue is therefore matched against its own URL host
+        and against the hosts of its evidence HTTP messages.
+        """
+        protocol = service.getProtocol()
+        host = service.getHost()
+        port = service.getPort()
+
+        issues = self._callbacks.getScanIssues(
+            "{}://{}".format(protocol, host)
+        )
+        if not issues:
+            return []
+
+        matched = []
+        excluded_hosts = set()
+        for issue in issues:
+            if self.issueMatchesService(issue, service):
+                matched.append(issue)
+            else:
+                issue_target = self.getIssueTarget(issue)
+                if issue_target is not None:
+                    excluded_hosts.add("{}://{}:{}".format(
+                        issue_target[0], issue_target[1], issue_target[2]))
+
+        excluded = len(issues) - len(matched)
+        if excluded:
+            print(
+                "[+] Ignored {} issue(s) located on other hosts returned "
+                "by Burp for {}://{}: {}.".format(
+                    excluded, protocol, host,
+                    ", ".join(sorted(excluded_hosts))))
+        return matched
 
     def countHostIssues(self, requestResponses):
         count = 0
         icount = 0
         for reqResp in requestResponses:
-            prtl = reqResp.getHttpService().getProtocol()
-            url = reqResp.getHttpService().getHost()
-            requestIssues = self._callbacks.getScanIssues("{}://{}".format(prtl, url))
+            service = reqResp.getHttpService()
+            requestIssues = self.getIssuesForService(service)
 
             if requestIssues:
                 if len(requestIssues) > 0:
                     count += 1
-                    for issue in requestIssues:
-                        icount += 1
+                    icount += len(requestIssues)
 
         return count, icount
 
@@ -764,13 +1153,13 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
     def requestAPI(self, filename):
         report_id = os.path.splitext(os.path.basename(filename))[0]
         if not self.uploadLock.acquire(False):
-            print("[-] Duplicate upload ignored for report ID: {}".format(
-                report_id))
+            print("[i] Report ID already being sent; duplicate upload "
+                  "ignored for report ID: {}".format(report_id))
             return
         try:
             if report_id in self.submittedFileIds:
-                print("[-] Duplicate upload ignored for report ID: {}".format(
-                    report_id))
+                print("[i] Report ID already queued; duplicate upload "
+                      "ignored for report ID: {}".format(report_id))
                 return
             self.submittedFileIds.add(report_id)
         finally:
@@ -878,12 +1267,20 @@ class BurpExtender(IBurpExtender, IScannerListener, IContextMenuFactory,
             print("[-] Failed sending Issues ID: {} - {}".format(
                 name_csv.replace(".csv", ""), msg_erro))
 
-            JOptionPane.showMessageDialog(
-                None,
+            self.showMessageAsync(
                 msg_erro,
                 "Failed to send Issues",
                 JOptionPane.ERROR_MESSAGE)
             self.removeCSV(filename)
+
+    def showMessageAsync(self, message, title, message_type):
+        """Show a dialog on the EDT so a worker thread never blocks on it."""
+        try:
+            SwingUtilities.invokeLater(
+                lambda: JOptionPane.showMessageDialog(
+                    None, message, title, message_type))
+        except Exception as e:
+            print("[-] Unable to show dialog: {}".format(e))
 
     def checkAuth(self):
         """
