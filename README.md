@@ -45,9 +45,13 @@ After clicking on "Sending Issues", you must confirm project to send hosts or no
 
 The project choice (a Project ID or **No Project**) is reused for the current Burp session. Choose **Limpar ID Projeto** on the GAT CORE Settings tab to select a different project.
 
-The extension then displays the findings for the selected hosts. All findings are selected by default. Use **Selecionar tudo** or **Desselecionar tudo**, or change individual checkboxes, then choose **Enviar selecionadas**. Choosing **Cancelar** stops the export.
+The extension then displays the findings for the selected hosts, with the target hosts (protocol://host:port) shown at the top. All findings are selected by default. Each row shows the severity, the issue title and the issue path. Use the **Filtrar** field to narrow the visible findings by typing (filtering only hides rows; selections are preserved and all rows return when the field is cleared), use **Selecionar tudo** or **Desselecionar tudo**, or change individual checkboxes, then choose **Enviar selecionadas**. The dialog shows the total number of issues and the number of currently selected issues. Choosing **Cancelar** stops the export.
 
 Issues whose Burp severity is **False positive** are excluded before the selection dialog and are not written to the CSV or sent to GAT. The Output tab logs how many were excluded.
+
+The `IssueType` CSV column contains `burp-` plus the MD5 of the Burp issue type ID concatenated with the issue title (`md5(issue type + issue title)`), so the same issue type/title pair always yields the same identifier.
+
+The CSV also includes `Request_Headers`, `Request_Payload`, `Response_Headers` and `Response_Payload`, taken from the same evidence HTTP message used for `Web_Application_Path`: the message Burp actually sent during testing, preferring one whose request path differs from the original issue URL. Issues and evidence whose URL host does not match the selected target host are ignored, and evidence from other hosts (for example requests Burp followed after a redirect) is not used. Excluded or empty content is written as an empty cell. Headers are included as text. Payloads are included only when the `Content-Type` is HTML, XML, JSON or plain text (`text/html`, `text/plain`, `text/xml`, `text/json`, `application/xml`, `application/json`, `application/xhtml+xml`, and `+json`/`+xml` types), the body is not compressed/binary, and the content is truncated to 1 KB. Each cell is encoded as `BASE64_DECODE:` followed by the Base64 content; excluded or empty payloads are written as an empty cell.
 
 Repeated context-menu actions within five seconds are ignored, and each generated CSV ID is submitted at most once per extension session. The Output tab logs the report ID for each upload attempt so duplicate executions can be matched to their requests.
 
